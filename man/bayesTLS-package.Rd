@@ -17,6 +17,7 @@ fitted model.
 Useful links:
 \itemize{
   \item \url{https://github.com/daniel1noble/bayesTLS}
+  \item \url{https://www.biorxiv.org/content/10.64898/2026.07.16.738378v1}
   \item Report bugs at \url{https://github.com/daniel1noble/bayesTLS/issues}
 }
 
@@ -26,6 +27,7 @@ Useful links:
 
 Authors:
 \itemize{
+  \item Daniel W. A. Noble \email{daniel.noble@anu.edu.au}
   \item Pieter A. Arnold
   \item Shinichi Nakagawa
   \item Patrice Pottier \email{patrice.pottier@bioenv.gu.se}

@@ -274,3 +274,154 @@ load_fixture_workflow_beta <- function() {
           file    = fit_path,
           refresh = 0)
 }
+
+# Censored Beta fixture: the Beta simulator's truth on the half-decade design,
+# with every reading below 0.1 recorded as 0 (an instrument floor), standardised
+# with detection_limit = 0.1 so those readings are left-censored. Default
+# (all-four) model; settings as the other Beta fixture.
+load_fixture_workflow_beta_censored <- function(seed = 20261126) {
+  fixture_dir <- here::here("tests", "testthat", "fixtures")
+  dir.create(fixture_dir, showWarnings = FALSE, recursive = TRUE)
+  raw <- simulate_tdt_beta(durations_hours = phase3_hours, n_rep = 8, floor = 0.1,
+                           seed = seed)
+  std <- standardize_data(raw, temp = "T", duration = "t_hours",
+                          proportion = "y_prop", duration_unit = "hours",
+                          detection_limit = 0.1)
+  wf <- fit_4pl(std,
+                chains  = 2, iter = 1500, warmup = 750, cores = 2, seed = 1,
+                control = list(adapt_delta = 0.95, max_treedepth = 12),
+                file    = file.path(fixture_dir,
+                                    paste0("sim_fit_beta_censored",
+                                           if (seed != 20261126) paste0("_seed", seed))),
+                refresh = 0)
+  attr(wf, "truth") <- truth_summary(attr(raw, "truth"))
+  wf
+}
+
+# --- Phylogenetic (gr(cov = )) fixtures: issue #12 ---------------------------
+#
+# All three loaders share ONE simulated dataset built deterministically from
+# the committed truth (fixtures/phylo_truth.rds: tree-structured correlation A
+# + fixed species CTmax deviations; see data-raw/make_phylo_test_fixture.R).
+# Direct parameterisation, phylo random intercept on ctmax, common z.
+phylo_truth <- function() {
+  readRDS(here::here("tests", "testthat", "fixtures", "phylo_truth.rds"))
+}
+
+simulate_phylo_tdt <- function(truth = phylo_truth(), seed = 20260928) {
+  set.seed(seed)
+  grid <- expand.grid(species = truth$species,
+                      temp    = c(37, 39, 41, 43),
+                      t_hours = c(0.5, 2, 8, 32),
+                      KEEP.OUT.ATTRS = FALSE, stringsAsFactors = FALSE)
+  ctmax_i <- truth$ctmax_global + truth$ctmax_dev[grid$species]
+  log10t50 <- (ctmax_i - grid$temp) / truth$z     # log10 hours (t_ref = 1 h)
+  p_surv <- truth$low + (truth$up - truth$low) /
+    (1 + exp(truth$k * (log10(grid$t_hours) - log10t50)))
+  grid$n_total <- 30L
+  grid$n_surv  <- rbinom(nrow(grid), grid$n_total, p_surv)
+  standardize_data(grid, temp = "temp", duration = "t_hours",
+                   n_total = "n_total", n_surv = "n_surv",
+                   duration_unit = "hours")
+}
+
+phylo_fit_args <- function() {
+  list(chains = 2, iter = 1000, warmup = 500, cores = 2, seed = 1,
+       control = list(adapt_delta = 0.95, max_treedepth = 12), refresh = 0)
+}
+
+# Phylogenetic covariance fit: ctmax = ~ 1 + (1 | gr(species, cov = A)).
+load_fixture_workflow_phylo <- function() {
+  truth <- phylo_truth()
+  std   <- simulate_phylo_tdt(truth)
+  A     <- truth$A
+  wf <- do.call(fit_4pl, c(list(
+    std, ctmax = ~ 1 + (1 | gr(species, cov = A)), z = ~ 1, t_ref = 60,
+    data2 = list(A = A),
+    file  = here::here("tests", "testthat", "fixtures", "sim_fit_phylo_small")),
+    phylo_fit_args()))
+  attr(wf, "phylo_truth") <- truth
+  wf
+}
+
+# Identity-covariance twin: gr(species, cov = I) on the SAME data.
+load_fixture_workflow_phylo_ident <- function() {
+  truth  <- phylo_truth()
+  std    <- simulate_phylo_tdt(truth)
+  A_ident <- diag(length(truth$species))
+  dimnames(A_ident) <- list(truth$species, truth$species)
+  wf <- do.call(fit_4pl, c(list(
+    std, ctmax = ~ 1 + (1 | gr(species, cov = A_ident)), z = ~ 1, t_ref = 60,
+    data2 = list(A_ident = A_ident),
+    file  = here::here("tests", "testthat", "fixtures", "sim_fit_phylo_ident")),
+    phylo_fit_args()))
+  attr(wf, "phylo_truth") <- truth
+  wf
+}
+
+# Plain random-intercept twin: (1 | species), no covariance matrix.
+load_fixture_workflow_phylo_plain <- function() {
+  truth <- phylo_truth()
+  std   <- simulate_phylo_tdt(truth)
+  wf <- do.call(fit_4pl, c(list(
+    std, ctmax = ~ 1 + (1 | species), z = ~ 1, t_ref = 60,
+    file  = here::here("tests", "testthat", "fixtures", "sim_fit_phylo_plain")),
+    phylo_fit_args()))
+  attr(wf, "phylo_truth") <- truth
+  wf
+}
+
+# --- Alternative-models Phase 3: each dose-response model, fitted ------------
+#
+# Durations of the Phase 3 recovery design: every half decade from 0.05 to
+# 50 h (7), at simulate_tdt()'s temperatures (30, 33, 36 degC) and truth, 3
+# replicates of 30 (63 rows). Every temperature then has durations on both
+# shoulders of its curve, so the data pin z. With simulate_tdt()'s default
+# decade steps they do not: a steep curve can slide each temperature's midpoint
+# within a decade-wide gap between durations, so the data barely fix z for any
+# curve and the estimate leans on the priors (exact large-sample comparison of
+# designs in notes/package_design/alt_models_phase3/R/kl_design_check.R).
+phase3_hours <- 10^seq(log10(0.05), log10(50), by = 0.5)
+
+# Data simulated under `model` with the Phase 3 design (seed 7 by default),
+# fitted with `fit_model`: the matching model, or another one to test
+# misspecification. Carries attr "truth" (truth_summary() under the simulating
+# model). Cached at fixtures/sim_fit_model_<model>[_as_<fit_model>][_seed<s>].rds.
+# brms refits a cached fit when its Stan code or data change, not when the
+# sampler settings or brms do, so a cached fit drawn with other chains or draws
+# or under another brms version is refitted here. (Other sampler controls,
+# e.g. adapt_delta, are not checked: delete the git-ignored fixtures after
+# changing them.)
+load_fixture_workflow_model <- function(model, fit_model = model, seed = 7) {
+  fixture_dir <- testthat::test_path("fixtures")
+  dir.create(fixture_dir, showWarnings = FALSE, recursive = TRUE)
+  model     <- tdt_model_spec(model)$name
+  fit_model <- tdt_model_spec(fit_model)$name
+  raw <- simulate_tdt(durations_hours = phase3_hours, n_rep = 3, seed = seed,
+                      model = model)
+  std <- standardize_data(raw, temp = "T", duration = "t_hours",
+                          n_total = "n_trials", n_surv = "y_alive",
+                          duration_unit = "hours")
+  fit_fun <- switch(fit_model,
+                    "log-logistic" = fit_4pl,
+                    "log-normal"   = fit_lognormal,
+                    weibull1       = function(...) fit_weibull(..., type = 1),
+                    weibull2       = function(...) fit_weibull(..., type = 2))
+  stem <- paste0("sim_fit_model_", gsub("-", "", model),
+                 if (fit_model != model) paste0("_as_", gsub("-", "", fit_model)),
+                 if (seed != 7) paste0("_seed", seed))
+  args <- list(chains = 2, iter = 1200, warmup = 600, cores = 2, seed = 1,
+               control = list(adapt_delta = 0.95, max_treedepth = 12),
+               file = file.path(fixture_dir, stem), refresh = 0)
+  wf  <- do.call(fit_fun, c(list(std), args))
+  fit <- get_brmsfit(wf)
+  stale <- brms::nchains(fit) != args$chains ||
+    brms::ndraws(fit) != args$chains * (args$iter - args$warmup) ||
+    !identical(as.character(fit$version$brms),
+               as.character(utils::packageVersion("brms")))
+  if (stale) {
+    wf <- do.call(fit_fun, c(list(std), utils::modifyList(args, list(file_refit = "always"))))
+  }
+  attr(wf, "truth") <- truth_summary(attr(raw, "truth"), model = model)
+  wf
+}

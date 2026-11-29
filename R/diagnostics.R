@@ -134,6 +134,9 @@ tdt_max_treedepth <- function(fit) {
 #'   single-condition fit then returns one block (no group column).
 #' @return A tibble with columns `parameter`, `median`, `lower`, `upper`
 #'   (plus the moderator column(s) for a grouped fit).
+#'   The fit's dose-response model is attached as attribute `"model"`:
+#'   `k` is the steepness on log10 time for every model, but its value is not
+#'   comparable across models (see [fit_lognormal()], [fit_weibull()]).
 #' @examples
 #' \dontrun{
 #' tdt_parameter_table(wf)
@@ -152,7 +155,7 @@ tdt_parameter_table <- function(workflow, by = NULL) {
   # Evaluate low/up/k/mid at temp_c = 0 (constant-shape asymptotes + midpoint
   # intercept) and temp_c = 1 (for the linear midpoint slope), per group.
   nd <- tls_build_grid(fit$data, by = by, temp = "temp_c", temp_grid = c(0, 1))
-  sp <- tls_eval_subpars(fit, nd, workflow$meta$bounds, mode = "relative")
+  sp <- tls_eval_subpars(fit, nd, tdt_workflow_bounds(workflow), mode = "relative")
 
   summary_row <- function(x, name) {
     # Non-finite per-draw values (e.g. +/-Inf z/CTmax from a near-zero midpoint
@@ -188,19 +191,26 @@ tdt_parameter_table <- function(workflow, by = NULL) {
       tab <- cbind(nd[ci[1], by, drop = FALSE], tab, row.names = NULL)
     tab
   })
-  dplyr::bind_rows(per_group)
+  out <- dplyr::bind_rows(per_group)
+  # k's meaning (its slope factor) is model-specific; carry the model along.
+  attr(out, "model") <- tdt_model(workflow)
+  out
 }
 
 #' Bayesian \eqn{R^2} for a fitted TDT workflow
 #'
 #' A thin tidy wrapper around [brms::bayes_R2()] for a fitted `bayes_tls`
 #' workflow: it pulls the underlying `brmsfit` (erroring clearly on an unfitted
-#' workflow, via [get_brmsfit()]) and returns the posterior median \eqn{R^2}
-#' with its standard error and 95% credible interval as a one-row tibble, rather
+#' workflow, via [get_brmsfit()]) and returns the posterior mean \eqn{R^2}
+#' (the median with `robust = TRUE`, passed via `...`) with its standard error
+#' and 95% credible interval as a one-row tibble, rather
 #' than the bare matrix `brms::bayes_R2()` returns. Pass `...` straight through
 #' to [brms::bayes_R2()] (e.g. `re_formula = NA` to exclude group-level effects,
 #' or `ndraws =` to subsample). Map over a named list of workflows to build a
-#' multi-fit table.
+#' multi-fit table. For a fit with censored readings
+#' ([standardize_data()]'s `detection_limit`), those readings enter
+#' \eqn{R^2} at their limit rather than at their unknown true value, so the
+#' function warns that the value is only a rough guide.
 #'
 #' @param workflow A fitted `bayes_tls` workflow returned by [fit_4pl()].
 #' @param ... Further arguments passed to [brms::bayes_R2()].
@@ -219,7 +229,17 @@ tdt_parameter_table <- function(workflow, by = NULL) {
 #' @export
 bayes_R2_tls <- function(workflow, ...) {
   fit <- get_brmsfit(workflow)            # clear error if the workflow is unfitted
-  r   <- brms::bayes_R2(fit, ...)
+  censored <- inherits(workflow, "bayes_tls") && isTRUE(workflow$meta$censored)
+  r <- withCallingHandlers(
+    brms::bayes_R2(fit, ...),
+    warning = function(w) {
+      if (censored && grepl("censored", conditionMessage(w), fixed = TRUE))
+        invokeRestart("muffleWarning")
+    })
+  if (censored && any(workflow$data$censored %in% c("left", "right")))
+    warning("bayes_R2_tls(): this fit has censored readings, which enter R^2 at ",
+            "their detection limit rather than at their unknown true value, so ",
+            "R^2 is only a rough guide here.", call. = FALSE)
   # brms::bayes_R2() returns a 1-row matrix with columns
   # Estimate / Est.Error / Q2.5 / Q97.5 (the quantile labels track `probs`).
   # This wrapper reshapes that summary; passing summary = FALSE via ... yields a

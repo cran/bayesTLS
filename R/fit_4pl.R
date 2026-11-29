@@ -1,7 +1,7 @@
 # Build and fit the joint Bayesian 4PL with built-in beta_binomial(link =
 # "identity"). The asymptote reparam keeps the 4PL output inside (low_min,
 # up_max) so identity link is safe; see
-# notes/2026-05-12-identity-vs-logit-link.qmd for the empirical comparison.
+# notes/package_design/2026-05-12-identity-vs-logit-link.qmd for the empirical comparison.
 
 #' Build the brms formula for the joint Bayesian 4PL
 #'
@@ -19,7 +19,11 @@
 #'   `<response_var> ~ <4PL>` with no `trials()` term. With `link = "identity"`
 #'   the 4PL value is the mean directly (safe because the reparam keeps it in
 #'   `(0, 1)`); with `link = "logit"` the 4PL is wrapped in `logit()` so the mean
-#'   is still the 4PL value.
+#'   is still the 4PL value. With `censored = TRUE` the response becomes
+#'   `<response_var> | cens(censored) ~ <4PL>`: rows flagged `"left"` or
+#'   `"right"` in a `censored` column contribute the probability of lying below
+#'   or above their recorded limit instead of a density (see the
+#'   `detection_limit` argument of [standardize_data()]).
 #'
 #' If a parameter has no real temperature effect, its `temp_c` slope shrinks
 #' toward zero under the prior and the fit reduces cleanly to the simpler case.
@@ -42,6 +46,14 @@
 #'                       proportion) fit. Ignored for count families. Default
 #'                       `"survival"` (the column [standardize_data()] writes for
 #'                       a `proportion` response).
+#' @param censored       Logical. `TRUE` adds brms's censoring term to a `Beta`
+#'                       response, `<response_var> | cens(censored)`, so rows
+#'                       flagged `"left"`/`"right"` in a `censored` column enter
+#'                       the likelihood as the probability of lying beyond their
+#'                       limit. Default `FALSE`. [fit_4pl()] and the other
+#'                       fitters set it from the data when [standardize_data()]
+#'                       was given a `detection_limit`. Errors for the count
+#'                       families.
 #' @param temp_effects   Character vector naming which 4PL sub-parameters carry a
 #'                       `temp_c` slope: any subset of `c("low", "up", "k",
 #'                       "mid")`. Default is all four — temperature can affect
@@ -116,6 +128,8 @@
 #' make_4pl_formula(temp_effects = "mid")            # constant-shape TDT
 #' make_4pl_formula(family = brms::Beta(link = "identity"),
 #'                  response_var = "survival")
+#' make_4pl_formula(family = brms::Beta(link = "identity"),
+#'                  censored = TRUE)           # censored readings
 #' make_4pl_formula(ctmax = ~ life_stage, z = ~ life_stage)  # direct CTmax/z
 #' @export
 make_4pl_formula <- function(random_effects = NULL,
@@ -135,20 +149,93 @@ make_4pl_formula <- function(random_effects = NULL,
                              p              = 0.5,
                              log10_tref     = 0,
                              lower          = 0,
-                             upper          = 1) {
+                             upper          = 1,
+                             censored       = FALSE) {
+  make_tdt_formula(model = "log-logistic",
+                   random_effects = random_effects,
+                   bounds         = bounds,
+                   family         = family,
+                   response_var   = response_var,
+                   temp_effects   = temp_effects,
+                   ctmax          = ctmax,
+                   z              = z,
+                   up             = up,
+                   low            = low,
+                   k              = k,
+                   mid            = mid,
+                   by             = by,
+                   threshold      = threshold,
+                   p              = p,
+                   log10_tref     = log10_tref,
+                   lower          = lower,
+                   upper          = upper,
+                   censored       = censored)
+}
 
+#' Build the brms formula for a joint Bayesian four-parameter dose-response model
+#'
+#' Model-generic twin of [make_4pl_formula()]: the same construction with the
+#' curve chosen by `model`. [make_4pl_formula()] is `make_tdt_formula(model =
+#' "log-logistic")` and keeps meaning the log-logistic.
+#'
+#' @param model Dose-response curve: `"log-logistic"` (the 4PL),
+#'   `"log-normal"` (probit), `"weibull1"` (Weibull type 1, the
+#'   Gompertz-shaped curve on log time) or `"weibull2"` (Weibull type 2).
+#'   Every model is written in its midpoint form, so `mid`, the TDT line,
+#'   `z` and `CTmax` mean the same thing for all of them; only the shape of
+#'   the curve and the absolute-threshold correction differ.
+#' @param threshold `"relative"` (default) or `"absolute"`, as in
+#'   [make_4pl_formula()], except that `"absolute"` bakes the chosen model's
+#'   correction into `mid`: \eqn{(1/k)\log((up-p)/(p-low))} for the
+#'   log-logistic, and the log-normal and Weibull models' own closed forms
+#'   otherwise.
+#' @inheritParams make_4pl_formula
+#' @inherit make_4pl_formula return
+#' @examples
+#' make_tdt_formula(model = "log-normal")
+#' make_tdt_formula(model = "weibull1", ctmax = ~ 1, z = ~ 1)
+#' @export
+make_tdt_formula <- function(model = "log-logistic",
+                             random_effects = NULL,
+                             bounds         = NULL,
+                             family         = brms::beta_binomial(
+                               link = "identity"),
+                             response_var   = "survival",
+                             temp_effects   = c("low", "up", "k", "mid"),
+                             ctmax          = NULL,
+                             z              = NULL,
+                             up             = NULL,
+                             low            = NULL,
+                             k              = NULL,
+                             mid            = NULL,
+                             by             = NULL,
+                             threshold      = c("relative", "absolute"),
+                             p              = 0.5,
+                             log10_tref     = 0,
+                             lower          = 0,
+                             upper          = 1,
+                             censored       = FALSE) {
+
+  if (!is.logical(censored) || length(censored) != 1L || is.na(censored))
+    stop("`censored` must be TRUE or FALSE.", call. = FALSE)
   if (is.null(bounds)) bounds <- c(lower, upper)
   threshold <- match.arg(threshold)
   b <- compute_4pl_bounds(bounds[1], bounds[2])
 
   family <- validate_4pl_family(family)
+  mod    <- tdt_model_spec(model)
 
   low_expr <- sprintf("(%.6f + inv_logit(lowraw) * %.6f)", b$low_min, b$low_w)
   up_expr  <- sprintf("(%.6f + inv_logit(upraw)  * %.6f)", b$up_min,  b$up_w)
 
   # Response LHS + optional logit() wrap, shared across parameterisations.
   is_beta  <- identical(family$family, "beta")
-  resp_lhs <- if (is_beta) response_var else "n_surv | trials(n_total)"
+  if (censored && !is_beta)
+    stop("`censored = TRUE` needs the Beta family (a continuous-proportion ",
+         "response); count responses are not censored.", call. = FALSE)
+  resp_lhs <- if (!is_beta) "n_surv | trials(n_total)"
+              else if (censored) paste(response_var, "| cens(censored)")
+              else response_var
   wrap     <- function(rhs) if (is_beta && identical(family$link, "logit"))
                               sprintf("logit(%s)", rhs) else rhs
 
@@ -156,9 +243,7 @@ make_4pl_formula <- function(random_effects = NULL,
     ## ---- midpoint parameterisation ----
     temp_effects <- match.arg(temp_effects, c("low", "up", "k", "mid"),
                               several.ok = TRUE)
-    main_rhs  <- sprintf(
-      "%s + (%s - %s) / (1 + exp(exp(logk) * (logd - mid)))",
-      low_expr, up_expr, low_expr)
+    main_rhs  <- mod$rhs(low_expr, up_expr)
     # Each sub-parameter's RHS. An explicit formula always wins. Otherwise:
     #  * with a `by` moderator -> ALL four get `temp_c * by` (treatment-coded, so
     #    the reference level keeps the centred Intercept prior and the per-group
@@ -250,8 +335,8 @@ make_4pl_formula <- function(random_effects = NULL,
       call. = FALSE)
   mid_rel   <- sprintf("(%g - (temp_c - CTmaxdev) / exp(logz))", log10_tref)
   mid_expr  <- if (identical(threshold, "relative")) mid_rel else
-    sprintf("(%s - (1/exp(logk)) * log((up - %g)/(%g - low)))", mid_rel, p, p)
-  main_rhs  <- "low + (up - low) / (1 + exp(exp(logk) * (logd - mid)))"
+    sprintf("(%s - %s)", mid_rel, mod$abs_corr_stan(p))
+  main_rhs  <- mod$rhs("low", "up")
 
   brms::bf(
     stats::as.formula(sprintf("%s ~ %s", resp_lhs, wrap(main_rhs))),
@@ -278,6 +363,16 @@ make_4pl_formula <- function(random_effects = NULL,
 #' To fit separate categories (life stages, species, populations), filter `data`
 #' per category and call this function once per subset.
 #'
+#' Censored readings: if [standardize_data()] was given a `detection_limit`
+#' (a continuous-proportion response whose instrument cannot resolve values
+#' beyond a limit), the fit adds brms's `cens()` term to the response so those
+#' readings contribute the probability of lying beyond the limit. Only the
+#' response side of the formula changes (`survival | cens(censored)`); the
+#' 4PL, the priors and every downstream reader of the curve are the same.
+#' Because censored readings then score as probabilities in `log_lik()`,
+#' `loo()` and `waic()`, compare such a fit only with fits to the same data
+#' and the same `detection_limit`.
+#'
 #' @param data           Output of [standardize_data()].
 #' @param random_effects Optional character vector of grouping variables for
 #'                       random intercepts on `mid`.
@@ -289,7 +384,9 @@ make_4pl_formula <- function(random_effects = NULL,
 #'                       prefer `temp_effects = "mid"` (constant-shape), which
 #'                       estimates only the midpoint's temperature slope (= -1/z)
 #'                       and shares the asymptotes and steepness across
-#'                       temperature. Passed to [make_4pl_formula()].
+#'                       temperature. Passed to the formula builder
+#'                       ([make_4pl_formula()] for `fit_4pl()`,
+#'                       [make_tdt_formula()] for the other models).
 #' @param lower,upper    Response-scale bounds for the asymptotes. Default
 #'                       `0, 1`; pass `lower = 0.85, upper = 1` for sublethal
 #'                       data bounded above zero.
@@ -300,9 +397,11 @@ make_4pl_formula <- function(random_effects = NULL,
 #'                       `proportion` response. Pass an explicit family to
 #'                       override (e.g. `binomial(link = "identity")` for the
 #'                       no-overdispersion count case).
-#' @param prior          Optional `brmsprior` object. If `NULL` (default),
-#'                       [make_4pl_priors()] builds defaults from `data`,
-#'                       `lower`, `upper`, and `random_effects`.
+#' @param prior          Optional `brmsprior` object. If `NULL` (default), the
+#'                       model's default priors are built from `data`,
+#'                       `lower`, `upper`, and `random_effects`
+#'                       ([make_4pl_priors()] for `fit_4pl()`,
+#'                       [make_tdt_priors()] for the other models).
 #' @param chains,iter,warmup,cores,seed Sampling arguments passed to [brms::brm()].
 #' @param backend        Either `"cmdstanr"` (default) or `"rstan"`.
 #' @param control        List of HMC control parameters.
@@ -315,12 +414,12 @@ make_4pl_formula <- function(random_effects = NULL,
 #' @param bounds         Length-2 `c(lower, upper)` asymptote interval;
 #'                       supersedes `lower`/`upper` when supplied.
 #' @param ctmax,z,up,low,k One-sided formulas selecting the **direct** CTmax/z
-#'                       parameterisation (see [make_4pl_formula()]). Supplying
+#'                       parameterisation (see [make_tdt_formula()]). Supplying
 #'                       `ctmax` and/or `z` fits CTmax and z directly; `up`/`low`/`k`
 #'                       are inherited from them when omitted. `up`/`low`/`k` also
 #'                       take explicit formulas in the **midpoint** parameterisation.
 #' @param mid,by         **Midpoint** parameterisation only (see
-#'                       [make_4pl_formula()]). `mid` is an explicit one-sided
+#'                       [make_tdt_formula()]). `mid` is an explicit one-sided
 #'                       formula for the midpoint (must carry `temp_c`); `by` is a
 #'                       moderator column-name shortcut applying the moderator to
 #'                       all four sub-parameters (`low`/`up`/`k`/`mid`) at once, so
@@ -343,6 +442,29 @@ make_4pl_formula <- function(random_effects = NULL,
 #' @param t_ref          Reference exposure for CTmax, in **minutes** (default 60,
 #'                       i.e. one hour). Converted to the model's log10-time scale
 #'                       via the data's `duration_unit`.
+#' @param data2          Named list of objects referenced by the model
+#'                       formulas but not part of `data` -- currently the
+#'                       covariance/correlation matrices used by
+#'                       `gr(<group>, cov = <name>)` random-effect terms, e.g.
+#'                       a phylogenetic correlation matrix from
+#'                       `ape::vcv(phy, corr = TRUE)`. Matrices are validated
+#'                       (symmetry, dimnames covering the grouping levels,
+#'                       unit diagonal) and passed to [brms::brm()].
+#' @param fix_asymptotes Pin one or both asymptotes instead of estimating them.
+#'                       Default `NULL`: `low` and `up` are estimated. `TRUE`
+#'                       fixes both at the response bounds (`0` and `1` for
+#'                       proportions); `c("up")` or `c("low")` fixes only that
+#'                       one at its bound and leaves the other estimated; a named
+#'                       numeric vector such as `c(low = 0.02)` or
+#'                       `c(low = 0, up = 1)` fixes the named ones at those
+#'                       values. A fixed asymptote cannot carry a formula (its
+#'                       formula becomes `~ 1` and it is dropped from
+#'                       `temp_effects`); it is pinned through a brms
+#'                       `constant()` prior, so every downstream function reads
+#'                       it like an estimated one. Values at the response bounds
+#'                       are pinned at the edge of the padded window (`0.001` /
+#'                       `0.999` with the defaults; see [compute_4pl_bounds()]).
+#'                       The effective values are stored in `meta$fix_asymptotes`.
 #' @param ...            Further arguments passed to [brms::brm()].
 #' @return A list of class `"bayes_tls"` with elements `fit`, `data`,
 #'         `formula`, `prior`, `meta`. See [print.bayes_tls()],
@@ -354,6 +476,15 @@ make_4pl_formula <- function(random_effects = NULL,
 #' wf <- fit_4pl(d, fit = FALSE)         # inspect spec only
 #' wf <- fit_4pl(d, file = "output/models/my_fit")
 #' wf <- fit_4pl(d, lower = 0.85)        # sublethal data
+#'
+#' # Phylogenetic model: species-level CTmax/z with a phylogenetic
+#' # correlation matrix (issue #12).
+#' A  <- ape::vcv(phy, corr = TRUE)      # unit-diagonal correlation matrix
+#' wf <- fit_4pl(d,
+#'               ctmax = ~ 1 + (1 | gr(species, cov = A)),
+#'               z     = ~ 1 + (1 | gr(species, cov = A)),
+#'               t_ref = 60, data2 = list(A = A))
+#' tls(wf, by = "species")               # per-species z / CTmax (shrunk via A)
 #' }
 #' @export
 fit_4pl <- function(data,
@@ -386,10 +517,107 @@ fit_4pl <- function(data,
                     threshold      = c("relative", "absolute"),
                     p              = 0.5,
                     t_ref          = 60,
+                    data2          = NULL,
+                    fix_asymptotes = NULL,
+                    ...) {
+  tdt_fit(model = "log-logistic",
+          data           = data,
+          random_effects = random_effects,
+          temp_effects   = temp_effects,
+          lower          = lower,
+          upper          = upper,
+          family         = family,
+          prior          = prior,
+          chains         = chains,
+          iter           = iter,
+          warmup         = warmup,
+          cores          = cores,
+          seed           = seed,
+          backend        = backend,
+          control        = control,
+          init           = init,
+          file           = file,
+          file_refit     = file_refit,
+          fit            = fit,
+          bounds         = bounds,
+          ctmax          = ctmax,
+          z              = z,
+          up             = up,
+          low            = low,
+          k              = k,
+          mid            = mid,
+          by             = by,
+          threshold      = threshold,
+          p              = p,
+          t_ref          = t_ref,
+          data2          = data2,
+          fix_asymptotes = fix_asymptotes,
+          ...)
+}
+
+# Internal engine behind fit_4pl(), fit_lognormal() and fit_weibull(): the
+# whole fitting workflow with the curve chosen by `model`. Kept unexported so
+# that each exported function's name says which curve it fits.
+#' @noRd
+tdt_fit <- function(model = "log-logistic",
+                    data,
+                    random_effects = NULL,
+                    temp_effects   = c("low", "up", "k", "mid"),
+                    lower          = 0,
+                    upper          = 1,
+                    family         = NULL,
+                    prior          = NULL,
+                    chains         = 4,
+                    iter           = 4000,
+                    warmup         = floor(iter / 2),
+                    cores          = chains,
+                    seed           = 123,
+                    backend        = "cmdstanr",
+                    control        = list(adapt_delta = 0.95,
+                                          max_treedepth = 12),
+                    init           = 0,
+                    file           = NULL,
+                    file_refit     = "on_change",
+                    fit            = TRUE,
+                    bounds         = NULL,
+                    ctmax          = NULL,
+                    z              = NULL,
+                    up             = NULL,
+                    low            = NULL,
+                    k              = NULL,
+                    mid            = NULL,
+                    by             = NULL,
+                    threshold      = c("relative", "absolute"),
+                    p              = 0.5,
+                    t_ref          = 60,
+                    data2          = NULL,
+                    fix_asymptotes = NULL,
                     ...) {
 
   threshold <- match.arg(threshold)
+  model     <- tdt_match_model(model)
   if (!is.null(bounds)) { lower <- bounds[1]; upper <- bounds[2] }
+
+  # Fixed asymptotes (prior-based, see tdt_resolve_fix_asymptotes()): force the
+  # pinned asymptote's formula to `~ 1`, refuse a conflicting user formula, and
+  # drop it from `temp_effects` so the metadata stays honest.
+  fx <- tdt_resolve_fix_asymptotes(fix_asymptotes, lower, upper)
+  if (!is.null(fx)) {
+    for (nm in names(fx)) {
+      f_user <- if (nm == "low") low else up
+      if (!is.null(f_user) && !identical(formula_rhs(f_user, "1"), "1"))
+        stop(sprintf(paste0("`%s` is fixed by `fix_asymptotes` but also has the ",
+                            "formula `%s = %s`; a fixed asymptote cannot vary ",
+                            "with temperature or moderators. Drop one of the ",
+                            "two."), nm, nm, formula_rhs(f_user, "1")),
+             call. = FALSE)
+    }
+    if (!is.null(fx$low)) low <- ~ 1
+    if (!is.null(fx$up))  up  <- ~ 1
+    temp_effects <- setdiff(temp_effects, names(fx))
+  }
+  fx_values <- tdt_fixed_asymptote_values(fx, compute_4pl_bounds(lower, upper),
+                                          lower, upper)
   direct <- !is.null(ctmax) || !is.null(z)
   if (direct && !is.null(random_effects))
     stop("In the direct CTmax/z parameterisation, random effects go INSIDE the ",
@@ -421,6 +649,17 @@ fit_4pl <- function(data,
     k     <- normalize_cellmeans(k,     data)
   }
 
+  # Validate covariance-matrix random effects (issue #12): gr(cov = ) terms
+  # need their matrix in `data2` (symmetric, level-covering dimnames, unit
+  # diagonal) and their grouping columns in `data`. Runs for both
+  # parameterisations; a no-op when no bar terms are present.
+  tdt_validate_data2(
+    list(ctmax = ctmax, z = z, up = up, low = low, k = k, mid = mid,
+         random_effects = if (!is.null(random_effects))
+           paste(tdt_format_random_effects(random_effects), collapse = " + ")
+         else NULL),
+    data = data, data2 = data2)
+
   meta <- attr(data, "tdt_meta") %||%
     list(temp_mean      = mean(data$temp, na.rm = TRUE),
          duration_unit  = "model_units",
@@ -429,6 +668,30 @@ fit_4pl <- function(data,
 
   response_type <- meta$response_type %||% "count"
   response_var  <- meta$response_var %||% "survival"
+  censored      <- isTRUE(meta$censored)
+  if (censored && !"censored" %in% names(data))
+    stop("The data's metadata says its readings are censored (a ",
+         "`detection_limit` was given to standardize_data()), but the ",
+         "`censored` column is missing. Re-run standardize_data().",
+         call. = FALSE)
+  # Censoring flags made by standardize_data(detection_limit = ) (the
+  # `censored` + `survival_recorded` pair) whose metadata was lost (e.g. by
+  # merge()) would otherwise be fitted as exact readings at the limit. A
+  # user's own `censored` column with intact metadata is left alone.
+  if (is.null(attr(data, "tdt_meta")) &&
+      all(c("censored", "survival_recorded") %in% names(data)) &&
+      any(data$censored %in% c("left", "right")))
+    stop("The data flag ", sum(data$censored %in% c("left", "right")),
+         " row(s) as censored (standardize_data(detection_limit = )) but ",
+         "their 'tdt_meta' attribute was lost (e.g. by merge()). Re-run ",
+         "standardize_data() with its `detection_limit` on the combined data.",
+         call. = FALSE)
+  if (censored && !all(data$censored %in% c("none", "left", "right")))
+    stop("The `censored` column holds values other than \"none\", \"left\" ",
+         "or \"right\" (e.g. NA after binding data standardised with and ",
+         "without a `detection_limit`). Standardise the combined raw data in one ",
+         "standardize_data() call, with a per-row limit column (NA = no limit) ",
+         "where limits differ.", call. = FALSE)
 
   # Default family from the response type when not supplied; otherwise validate
   # (and lightly coerce string names) so a misspecified family fails clearly
@@ -441,6 +704,9 @@ fit_4pl <- function(data,
   } else {
     family <- validate_4pl_family(family)
   }
+  if (censored && !identical(family$family, "beta"))
+    stop("Censored readings (from standardize_data(detection_limit = )) need ",
+         "the Beta family; got `", family$family, "`.", call. = FALSE)
 
   # Reference exposure for CTmax (direct mode): t_ref is in minutes; place it on
   # the model's log10-time scale. log10_tref = log10(t_ref / minutes-per-unit).
@@ -452,11 +718,13 @@ fit_4pl <- function(data,
   tm         <- if (identical(unit, "model_units")) 1 else tdt_unit_to_minutes(unit)
   log10_tref <- log10(t_ref / tm)
 
-  formula <- make_4pl_formula(random_effects = random_effects,
+  formula <- make_tdt_formula(model          = model,
+                              random_effects = random_effects,
                               lower          = lower,
                               upper          = upper,
                               family         = family,
                               response_var   = response_var,
+                              censored       = censored,
                               temp_effects   = temp_effects,
                               ctmax          = ctmax,
                               z              = z,
@@ -475,7 +743,8 @@ fit_4pl <- function(data,
     family_name <- family$family
     prior_phi   <- if (family_name %in% c("beta_binomial", "beta"))
                      "gamma(2, 0.1)" else NULL
-    prior <- make_4pl_priors(data           = data,
+    prior <- make_tdt_priors(model          = model,
+                             data           = data,
                              lower          = lower,
                              upper          = upper,
                              random_effects = random_effects,
@@ -484,7 +753,8 @@ fit_4pl <- function(data,
                              z              = z,
                              up             = up,
                              low            = low,
-                             k              = k)
+                             k              = k,
+                             fix_asymptotes = fix_asymptotes)
   }
 
   # Fixed-effect moderators (e.g. species, life_stage) the fit varies over:
@@ -509,10 +779,16 @@ fit_4pl <- function(data,
     upper            = upper,
     bounds           = compute_4pl_bounds(lower, upper),
     response_type    = response_type,
+    censored         = censored,
+    n_censored       = if (censored)
+                         c(left  = sum(data$censored == "left"),
+                           right = sum(data$censored == "right")),
     family           = family$family,
     link             = family$link,
+    model            = model,
     parameterization = if (direct) "direct" else "midpoint",
     threshold        = threshold,
+    fix_asymptotes   = fx_values,
     t_ref            = t_ref,
     log10_tref       = log10_tref,
     group_vars       = group_vars,
@@ -520,7 +796,7 @@ fit_4pl <- function(data,
   ))
 
   workflow <- structure(
-    list(fit = NULL, data = data, formula = formula,
+    list(fit = NULL, data = data, data2 = data2, formula = formula,
          prior = prior, meta = meta_full),
     class = "bayes_tls"
   )
@@ -538,6 +814,7 @@ fit_4pl <- function(data,
     brms::brm(
       formula    = formula,
       data       = data,
+      data2      = data2,
       prior      = prior,
       chains     = chains,
       iter       = iter,
@@ -558,7 +835,35 @@ fit_4pl <- function(data,
     }
   )
 
+  # A cached `file` returned as-is (e.g. file_refit = "never") may hold a fit
+  # of a different curve than the one requested; refuse it rather than label a
+  # log-logistic fit "log-normal" (or vice versa) in meta.
+  got <- tdt_model_from_formula(workflow$fit$formula)
+  if (!is.na(got) && !identical(got, model))
+    stop(sprintf(paste0("The fit brms returned (file = \"%s\") is a %s model, ",
+                        "but a %s model was requested. Delete the cached file ",
+                        "or use a different `file`."),
+                 file %||% "", got, model), call. = FALSE)
+  # Likewise a cached fit whose readings were (or were not) censored.
+  tdt_check_cached_censoring(workflow$fit$formula, censored, file)
+
   workflow
+}
+
+# Refuse a fit (typically a cached `file` returned under file_refit = "never")
+# whose response side disagrees with the requested censoring: a clamped fit
+# labelled censored, or the reverse, would misreport print(), bayes_R2_tls()
+# and the meaning of its log-likelihood.
+tdt_check_cached_censoring <- function(fit_formula, censored, file = NULL) {
+  got <- tdt_fit_censored(fit_formula)
+  if (!identical(got, isTRUE(censored)))
+    stop(sprintf(paste0("The fit brms returned (file = \"%s\") has %s readings, ",
+                        "but %s readings were requested. Delete the cached ",
+                        "file or use a different `file`."),
+                 file %||% "", if (got) "censored" else "uncensored",
+                 if (isTRUE(censored)) "censored" else "uncensored"),
+         call. = FALSE)
+  invisible(TRUE)
 }
 
 #' Whether a workflow has been fitted
@@ -657,14 +962,12 @@ validate_4pl_family <- function(family) {
 # (treatment) yield "species".
 rhs_fixed_vars <- function(rhs) {
   if (is.null(rhs) || !nzchar(rhs)) return(character(0))
-  # Drop (x | g) random-effect terms, CONSUMING any leading "+" so e.g.
-  # "1 + (1 | Day) + (1 | G_Room)" collapses cleanly to "1" rather than leaving a
-  # dangling "1 +" (which would make the as.formula() below abort).
-  rhs <- gsub("\\+?\\s*\\([^|]*\\|[^)]*\\)", "", rhs)
-  rhs <- gsub("\\+\\s*\\+", "+", rhs)                  # collapse any doubled "+"
-  rhs <- trimws(gsub("\\+\\s*$|^\\s*\\+", "", rhs))
-  if (rhs %in% c("", "1", "0")) return(character(0))
-  setdiff(all.vars(stats::as.formula(paste("~", rhs))), "temp_c")
+  # AST-based bar removal (tdt_split_bars): the old regexes stopped at the
+  # first ")" and mangled nested grouping calls like (1 | gr(species, cov = A))
+  # into unparseable text (issue #12).
+  fixed <- tdt_split_bars(rhs)$fixed
+  if (fixed %in% c("", "1", "0")) return(character(0))
+  setdiff(all.vars(stats::as.formula(paste("~", fixed))), "temp_c")
 }
 
 # Fixed-effect moderator variable names across the parameterisation's formulas,
@@ -689,9 +992,12 @@ direct_group_vars <- function(ctmax, z, up, low, k, mid = NULL, by = NULL) {
 normalize_cellmeans <- function(f, data) {
   if (is.null(f) || !inherits(f, "formula")) return(f)
   rhs   <- formula_rhs(f, "1")
-  re    <- regmatches(rhs, gregexpr("\\([^)]*\\|[^)]*\\)", rhs))[[1]]  # (x | g) terms
-  fe    <- gsub("\\([^)]*\\|[^)]*\\)", "", rhs)                        # fixed part only
-  terms <- trimws(strsplit(fe, "\\+")[[1]])
+  # AST-based split (tdt_split_bars): the old regexes truncated bar terms with
+  # nested parentheses -- (1 | gr(species, cov = A)) -- at the first ")".
+  sp    <- tdt_split_bars(rhs)
+  re    <- vapply(sp$bars, function(b)
+    paste0("(", paste(deparse(b), collapse = " "), ")"), character(1))
+  terms <- trimws(strsplit(sp$fixed, "\\+")[[1]])
   terms <- terms[nzchar(terms)]
   if (any(grepl("(^|[^[:alnum:]_.])0([^[:alnum:]_.]|$)|-\\s*1", terms)))
     return(f)                                       # already no-intercept
@@ -720,8 +1026,9 @@ formula_rhs <- function(f, default) {
 # (they stay on CTmax/z); intercept-only CTmax/z gives `temp_c`.
 resolve_shape <- function(shape_f, inherit_rhs) {
   if (!is.null(shape_f)) return(formula_rhs(shape_f, "temp_c"))
-  fe <- trimws(gsub("\\+?\\s*\\([^|]*\\|[^)]*\\)", "", inherit_rhs))  # drop (x | g)
-  fe <- trimws(gsub("\\+\\s*$|^\\s*\\+\\s*", "", fe))
+  # AST-based bar removal (tdt_split_bars); the old regex truncated nested
+  # grouping calls like (1 | gr(species, cov = A)) at the first ")".
+  fe <- trimws(tdt_split_bars(inherit_rhs)$fixed)
   if (fe %in% c("", "1")) return("temp_c")
   if (grepl("^0\\s*\\+", fe)) {                                       # cell-means 0 + G
     core <- trimws(sub("^0\\s*\\+\\s*", "", fe))

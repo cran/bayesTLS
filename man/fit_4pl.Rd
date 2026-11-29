@@ -34,6 +34,8 @@ fit_4pl(
   threshold = c("relative", "absolute"),
   p = 0.5,
   t_ref = 60,
+  data2 = NULL,
+  fix_asymptotes = NULL,
   ...
 )
 }
@@ -51,7 +53,9 @@ sparse designs (few temperatures x durations, small n)
 prefer \code{temp_effects = "mid"} (constant-shape), which
 estimates only the midpoint's temperature slope (= -1/z)
 and shares the asymptotes and steepness across
-temperature. Passed to \code{\link[=make_4pl_formula]{make_4pl_formula()}}.}
+temperature. Passed to the formula builder
+(\code{\link[=make_4pl_formula]{make_4pl_formula()}} for \code{fit_4pl()},
+\code{\link[=make_tdt_formula]{make_tdt_formula()}} for the other models).}
 
 \item{lower, upper}{Response-scale bounds for the asymptotes. Default
 \verb{0, 1}; pass \verb{lower = 0.85, upper = 1} for sublethal
@@ -65,9 +69,11 @@ data's \code{response_type} metadata:
 override (e.g. \code{binomial(link = "identity")} for the
 no-overdispersion count case).}
 
-\item{prior}{Optional \code{brmsprior} object. If \code{NULL} (default),
-\code{\link[=make_4pl_priors]{make_4pl_priors()}} builds defaults from \code{data},
-\code{lower}, \code{upper}, and \code{random_effects}.}
+\item{prior}{Optional \code{brmsprior} object. If \code{NULL} (default), the
+model's default priors are built from \code{data},
+\code{lower}, \code{upper}, and \code{random_effects}
+(\code{\link[=make_4pl_priors]{make_4pl_priors()}} for \code{fit_4pl()},
+\code{\link[=make_tdt_priors]{make_tdt_priors()}} for the other models).}
 
 \item{chains, iter, warmup, cores, seed}{Sampling arguments passed to \code{\link[brms:brm]{brms::brm()}}.}
 
@@ -89,13 +95,13 @@ fitting — useful for inspecting the formula and priors.}
 supersedes \code{lower}/\code{upper} when supplied.}
 
 \item{ctmax, z, up, low, k}{One-sided formulas selecting the \strong{direct} CTmax/z
-parameterisation (see \code{\link[=make_4pl_formula]{make_4pl_formula()}}). Supplying
+parameterisation (see \code{\link[=make_tdt_formula]{make_tdt_formula()}}). Supplying
 \code{ctmax} and/or \code{z} fits CTmax and z directly; \code{up}/\code{low}/\code{k}
 are inherited from them when omitted. \code{up}/\code{low}/\code{k} also
 take explicit formulas in the \strong{midpoint} parameterisation.}
 
 \item{mid, by}{\strong{Midpoint} parameterisation only (see
-\code{\link[=make_4pl_formula]{make_4pl_formula()}}). \code{mid} is an explicit one-sided
+\code{\link[=make_tdt_formula]{make_tdt_formula()}}). \code{mid} is an explicit one-sided
 formula for the midpoint (must carry \code{temp_c}); \code{by} is a
 moderator column-name shortcut applying the moderator to
 all four sub-parameters (\code{low}/\code{up}/\code{k}/\code{mid}) at once, so
@@ -122,6 +128,31 @@ afterwards via \code{\link[=tls]{tls()}} with
 i.e. one hour). Converted to the model's log10-time scale
 via the data's \code{duration_unit}.}
 
+\item{data2}{Named list of objects referenced by the model
+formulas but not part of \code{data} -- currently the
+covariance/correlation matrices used by
+\verb{gr(<group>, cov = <name>)} random-effect terms, e.g.
+a phylogenetic correlation matrix from
+\code{ape::vcv(phy, corr = TRUE)}. Matrices are validated
+(symmetry, dimnames covering the grouping levels,
+unit diagonal) and passed to \code{\link[brms:brm]{brms::brm()}}.}
+
+\item{fix_asymptotes}{Pin one or both asymptotes instead of estimating them.
+Default \code{NULL}: \code{low} and \code{up} are estimated. \code{TRUE}
+fixes both at the response bounds (\code{0} and \code{1} for
+proportions); \code{c("up")} or \code{c("low")} fixes only that
+one at its bound and leaves the other estimated; a named
+numeric vector such as \code{c(low = 0.02)} or
+\code{c(low = 0, up = 1)} fixes the named ones at those
+values. A fixed asymptote cannot carry a formula (its
+formula becomes \code{~ 1} and it is dropped from
+\code{temp_effects}); it is pinned through a brms
+\code{constant()} prior, so every downstream function reads
+it like an estimated one. Values at the response bounds
+are pinned at the edge of the padded window (\code{0.001} /
+\code{0.999} with the defaults; see \code{\link[=compute_4pl_bounds]{compute_4pl_bounds()}}).
+The effective values are stored in \code{meta$fix_asymptotes}.}
+
 \item{...}{Further arguments passed to \code{\link[brms:brm]{brms::brm()}}.}
 }
 \value{
@@ -141,6 +172,16 @@ intercepts attach to \code{mid} only. Use \code{temp_effects = "mid"} for the cl
 constant-shape TDT model (recommended for sparse designs — see \code{temp_effects}).
 To fit separate categories (life stages, species, populations), filter \code{data}
 per category and call this function once per subset.
+
+Censored readings: if \code{\link[=standardize_data]{standardize_data()}} was given a \code{detection_limit}
+(a continuous-proportion response whose instrument cannot resolve values
+beyond a limit), the fit adds brms's \code{cens()} term to the response so those
+readings contribute the probability of lying beyond the limit. Only the
+response side of the formula changes (\code{survival | cens(censored)}); the
+4PL, the priors and every downstream reader of the curve are the same.
+Because censored readings then score as probabilities in \code{log_lik()},
+\code{loo()} and \code{waic()}, compare such a fit only with fits to the same data
+and the same \code{detection_limit}.
 }
 \examples{
 \dontrun{
@@ -148,5 +189,14 @@ d  <- standardize_data(raw, ...)
 wf <- fit_4pl(d, fit = FALSE)         # inspect spec only
 wf <- fit_4pl(d, file = "output/models/my_fit")
 wf <- fit_4pl(d, lower = 0.85)        # sublethal data
+
+# Phylogenetic model: species-level CTmax/z with a phylogenetic
+# correlation matrix (issue #12).
+A  <- ape::vcv(phy, corr = TRUE)      # unit-diagonal correlation matrix
+wf <- fit_4pl(d,
+              ctmax = ~ 1 + (1 | gr(species, cov = A)),
+              z     = ~ 1 + (1 | gr(species, cov = A)),
+              t_ref = 60, data2 = list(A = A))
+tls(wf, by = "species")               # per-species z / CTmax (shrunk via A)
 }
 }
